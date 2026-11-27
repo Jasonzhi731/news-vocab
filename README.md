@@ -19,7 +19,16 @@ english-vocab-app/
     ├── sw.js  manifest.webmanifest  icons/
 ```
 
-## 前端 App（docs/）
+## 前端已搬到快報網站（2026-11-27）
+
+前端現在放在 news-wab repo 的 `study/`：<https://jasonzhi731.github.io/news-wab/study/>，和快報合成一個可加到主畫面的 App。
+本 repo 只留 Apps Script 後端（`gas/`）與匯入工具（`tools/`）；`docs/` 只剩轉址頁，讓舊網址自動跳到新網址。
+
+- 單字本共用：快報網站按 ☆ 收藏、單字複習裡按 ☆ 收藏，都寫進 Words 的 `saved`／`saved_at` 欄（`POST saveWords`、`GET ?action=saved`，時間較新的一方為準）。收藏的新字會優先出題。
+- 字典共用：閃卡讀快報網站的 `data/en/glossary.json`，缺中文時用它補，新聞原句每個字都能點來看中文。
+- 出刊自動補字：快報的 `publish_report.py` 上線後會跑 `export_vocab.py --push`（token 放在 `foundry-weekly-web/tools/vocab_api.json`，不進 git）。
+
+## 前端 App（舊說明，現位於 news-wab/study/）
 
 | 頁面 | 功能 |
 |---|---|

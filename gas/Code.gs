@@ -6,11 +6,13 @@
  *   Progress — SRS state per word (written only by the app via POST review)
  *   Log      — append-only review history
  *
- * GET  ?action=ping | words | due | stats
+ * GET  ?action=ping | words | due | stats | saved
  * POST body (Content-Type: text/plain, JSON):
  *   { token, action: "review",      reviews: [{ id, grade(0-3), ts, rid }] }
  *   { token, action: "upsertWords", words:   [{ word, meaning_zh, ... }] }
  *   { token, action: "aiExamples",  id, force }
+ *   { token, action: "saveWords",   items:   [{ word, meaning_zh, context_en, category, source, saved, ts }] }
+ *        -> star / unstar from the news site; adds unknown words, last write (by ts) wins
  *   { token, action: "auth" }       -> { ok: true } when the token is valid
  *
  * Script Properties:
@@ -28,13 +30,14 @@ const CFG = {
   PROGRESS: 'Progress',
   LOG: 'Log',
   WORD_COLS: ['id', 'word', 'meaning_zh', 'category', 'first_seen', 'last_seen', 'freq',
-    'context_en', 'source', 'ai_examples', 'ai_model', 'ai_updated_at', 'added_at', 'active'],
+    'context_en', 'source', 'ai_examples', 'ai_model', 'ai_updated_at', 'added_at', 'active',
+    'saved', 'saved_at'],
   PROGRESS_COLS: ['id', 'due', 'interval', 'ease', 'reps', 'lapses', 'last_review',
     'last_grade', 'total_reviews', 'created'],
   LOG_COLS: ['ts', 'id', 'grade', 'prev_interval', 'new_interval', 'due', 'client_ts', 'rid'],
   // Columns stored as plain text so Sheets never turns "2026-11-25" into a Date
   TEXT_COLS: {
-    Words: ['id', 'word', 'first_seen', 'last_seen', 'ai_updated_at', 'added_at'],
+    Words: ['id', 'word', 'first_seen', 'last_seen', 'ai_updated_at', 'added_at', 'saved_at'],
     Progress: ['id', 'due', 'last_review', 'created'],
     Log: ['ts', 'id', 'due', 'client_ts', 'rid'],
   },
@@ -58,6 +61,7 @@ function doGet(e) {
       case 'words': return { today: today_(), words: listWords_(p.all === '1') };
       case 'due':   return dueQueue_(int_(p.limit, 50), int_(p.newLimit, CFG.NEW_PER_DAY));
       case 'stats': return stats_();
+      case 'saved': return { today: today_(), saved: listSaved_() };
       default: throw apiError_(400, 'unknown action: ' + p.action);
     }
   });
@@ -77,6 +81,7 @@ function doPost(e) {
       case 'review':      return withLock_(() => applyReviews_(body.reviews || []));
       case 'upsertWords': return withLock_(() => upsertWords_(body.words || []));
       case 'aiExamples':  return aiExamples_(String(body.id || ''), !!body.force);
+      case 'saveWords':   return withLock_(() => saveWords_(body.items || []));
       default: throw apiError_(400, 'unknown action: ' + body.action);
     }
   });
@@ -106,8 +111,8 @@ function dueQueue_(limit, newLimit) {
     .sort((a, b) => cmp_(a.progress.due, b.progress.due) || a.progress.ease - b.progress.ease);
   const fresh = words
     .filter(w => !w.progress)
-    // newest news first, then the words that show up most often
-    .sort((a, b) => cmp_(b.last_seen, a.last_seen) || b.freq - a.freq);
+    // starred words first, then newest news, then the words that show up most often
+    .sort((a, b) => (b.saved - a.saved) || cmp_(b.last_seen, a.last_seen) || b.freq - a.freq);
   const P = table_(CFG.PROGRESS);
   const newToday = P.rows.filter(r => fmtDate_(r[P.col.created]) === today).length;
   const newRemaining = Math.max(0, newLimit - newToday);
@@ -294,6 +299,93 @@ function upsertWords_(words) {
 
   if (W.rows.length) W.sh.getRange(2, 1, W.rows.length, W.header.length).setValues(W.rows);
   return { added, updated, total: W.rows.length };
+}
+
+/** Every word that has ever been starred or unstarred (saved_at set), for merging with the site's local copy. */
+function listSaved_() {
+  const W = table_(CFG.WORDS);
+  if (!('saved_at' in W.col)) return [];
+  return W.rows
+    .filter(r => String(r[W.col.id] || '') && String(r[W.col.saved_at] || ''))
+    .map(r => {
+      const w = wordObj_(W, r);
+      return { id: w.id, word: w.word, meaning_zh: w.meaning_zh, context_en: w.context_en,
+        category: w.category, saved: w.saved, saved_at: String(r[W.col.saved_at]) };
+    });
+}
+
+/**
+ * Star / unstar from the news site (offline queue: last write by client ts wins, older ones are skipped).
+ * Unknown words are added (source "saved"); a word that only exists because it was starred is
+ * deactivated when unstarred and never studied, so it leaves the deck again.
+ */
+function saveWords_(items) {
+  if (!Array.isArray(items) || !items.length) throw apiError_(400, 'items must be a non-empty array');
+  ensureCols_(CFG.WORDS, CFG.WORD_COLS);
+  const W = table_(CFG.WORDS);
+  const P = table_(CFG.PROGRESS);
+  const c = W.col;
+  const today = today_();
+  const nowIso = nowIso_();
+  let applied = 0, added = 0, skipped = 0;
+
+  items
+    .slice()
+    .sort((a, b) => cmp_(String(a.ts || ''), String(b.ts || '')))
+    .forEach(src => {
+      const word = String(src.word || '').trim();
+      if (!word) return;
+      const id = makeId_(word);
+      const on = src.saved !== false;
+      const ts = String(src.ts || nowIso);
+      let pi = W.byId.get(id);
+      if (pi == null) {
+        if (!on) { skipped++; return; }
+        const row = W.header.map(() => '');
+        const set = (k, v) => { if (k in c) row[c[k]] = v; };
+        set('id', id);
+        set('word', word);
+        set('meaning_zh', String(src.meaning_zh || ''));
+        set('category', src.category === 'fin' ? 'fin' : '');
+        set('first_seen', today);
+        set('last_seen', today);
+        set('freq', 0);
+        set('context_en', String(src.context_en || ''));
+        set('source', String(src.source || 'saved'));
+        set('added_at', nowIso);
+        set('active', true);
+        W.rows.push(row);
+        pi = W.rows.length - 1;
+        W.byId.set(id, pi);
+        added++;
+      }
+      const row = W.rows[pi];
+      if (String(row[c.saved_at] || '') > ts) { skipped++; return; } // a newer star/unstar already won
+      row[c.saved] = on;
+      row[c.saved_at] = ts;
+      if (!row[c.meaning_zh] && src.meaning_zh) row[c.meaning_zh] = String(src.meaning_zh);
+      if (!row[c.context_en] && src.context_en) row[c.context_en] = String(src.context_en);
+      const starOnly = String(row[c.source] || '') === 'saved' || String(row[c.source] || '').indexOf('saved:') === 0;
+      if (starOnly && !P.byId.has(id)) row[c.active] = on;
+      else if (on) row[c.active] = true;
+      applied++;
+    });
+
+  if (W.rows.length) W.sh.getRange(2, 1, W.rows.length, W.header.length).setValues(W.rows);
+  return { applied, added, skipped, saved: listSaved_() };
+}
+
+/** Appends any missing header columns (so a new Code.gs works without re-running setup()). */
+function ensureCols_(name, cols) {
+  const sh = sheet_(name);
+  const width = sh.getLastColumn();
+  const header = width ? sh.getRange(1, 1, 1, width).getValues()[0].map(String) : [];
+  const missing = cols.filter(k => !header.includes(k));
+  if (!missing.length) return;
+  sh.getRange(1, header.length + 1, 1, missing.length).setValues([missing]);
+  (CFG.TEXT_COLS[name] || []).filter(k => missing.includes(k)).forEach(k => {
+    sh.getRange(1, header.length + 1 + missing.indexOf(k), sh.getMaxRows(), 1).setNumberFormat('@');
+  });
 }
 
 /* ============================ AI example sentences ============================ */
@@ -491,6 +583,7 @@ function table_(name) {
   header.forEach((h, i) => { if (h) col[h] = i; });
   // Keep blank rows so array index i always maps to sheet row i + 2 (writes go back in place)
   const rows = values;
+  rows.forEach(r => { while (r.length < header.length) r.push(''); }); // writes need a rectangle
   const byId = new Map();
   rows.forEach((r, i) => { const id = String(r[col.id] || ''); if (id) byId.set(id, i); });
   return { sh, header, col, rows, byId };
@@ -513,6 +606,7 @@ function wordObj_(W, r) {
     source: String(g('source')),
     ai_examples: ai,
     ai_model: String(g('ai_model')),
+    saved: isTrue_(g('saved')),
   };
 }
 
@@ -541,6 +635,10 @@ function recentRids_(logSh) {
 /** Must match tools/export_vocab.py make_id(). */
 function makeId_(word) {
   return String(word).trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function isTrue_(v) {
+  return v === true || /^(true|1|yes)$/i.test(String(v));
 }
 
 function isActive_(v) {

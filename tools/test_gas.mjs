@@ -134,4 +134,36 @@ post({ action: 'upsertWords', words: [{ word: 'tariff', context_en: 'Better sent
 const tf = get({ action: 'words' }).words.find(w => w.id === 'tariff');
 assert.equal(tf.context_en, 'Better sentence.'); assert.equal(tf.source, 'x#2');
 
+// --- stars from the news site (old sheet without saved columns: ensureCols_ adds them) ---
+sheets.Words.data[0] = sheets.Words.data[0].filter(h => h !== 'saved' && h !== 'saved_at');
+sheets.Words.data.forEach((row, i) => { if (i) row.length = sheets.Words.data[0].length; });
+assert.deepEqual(get({ action: 'saved' }).saved, []);
+r = post({ action: 'saveWords', items: [
+  { word: 'tariff', saved: true, ts: '2026-11-28T01:00:00.000Z' },
+  { word: 'reshoring', meaning_zh: '製造回流', context_en: 'Reshoring is costly.', saved: true, ts: '2026-11-28T01:00:01.000Z' },
+  { word: 'nothing', saved: false, ts: '2026-11-28T01:00:02.000Z' },
+] });
+assert.equal(r.ok, true); assert.equal(r.applied, 2); assert.equal(r.added, 1); assert.equal(r.skipped, 1);
+assert.ok(sheets.Words.data[0].includes('saved') && sheets.Words.data[0].includes('saved_at'));
+assert.deepEqual(r.saved.map(w => w.id).sort(), ['reshoring', 'tariff']);
+words = get({ action: 'words' }).words;
+assert.equal(words.find(w => w.id === 'reshoring').meaning_zh, '製造回流');
+assert.equal(words.find(w => w.id === 'tariff').saved, true);
+assert.equal(get({ action: 'due' }).new[0].id, 'reshoring'); // starred new words first
+// an older unstar (offline device) loses to the newer star
+r = post({ action: 'saveWords', items: [{ word: 'reshoring', saved: false, ts: '2026-11-28T00:59:00.000Z' }] });
+assert.equal(r.skipped, 1);
+// a newer unstar removes a star-only word from the deck; a vocab word stays active
+post({ action: 'saveWords', items: [
+  { word: 'reshoring', saved: false, ts: '2026-11-28T02:00:00.000Z' },
+  { word: 'tariff', saved: false, ts: '2026-11-28T02:00:00.000Z' },
+] });
+words = get({ action: 'words' }).words;
+assert.equal(words.find(w => w.id === 'reshoring'), undefined);
+assert.equal(words.find(w => w.id === 'tariff').saved, false);
+assert.equal(get({ action: 'saved' }).saved.find(w => w.id === 'reshoring').saved, false); // tombstone kept for merging
+post({ action: 'saveWords', items: [{ word: 'Reshoring', saved: true, ts: '2026-11-28T03:00:00.000Z' }] });
+assert.ok(get({ action: 'words' }).words.find(w => w.id === 'reshoring'));
+assert.equal(post({ action: 'saveWords', items: [] }).code, 400);
+
 console.log('all GAS tests passed');
